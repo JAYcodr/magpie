@@ -42,6 +42,7 @@ func (g *qualityGuard) enqueue(action, id string) {
 		if r.State != "pending" {
 			r.Batch = batchID()
 		}
+		r.Trigger = action
 		r.State = "queued"
 		r.Reason = ""
 		r.Summary = fingerprint.Summary{}
@@ -51,6 +52,11 @@ func (g *qualityGuard) enqueue(action, id string) {
 			r.Reason = "覆盖不足或参考库不可用"
 			g.event(t.alias() + " · " + r.Reason)
 		} else {
+			if action == "periodic" {
+				for range 3 {
+					g.state.Charges = append(g.state.Charges, probeCharge{Batch: r.Batch, At: g.now().UTC(), Reserved: true, Periodic: true})
+				}
+			}
 			g.jobs = append(g.jobs, qualityJob{t, r.Batch})
 		}
 		g.state.Records[k] = r
@@ -84,6 +90,9 @@ func (s *Server) drainQuality(ctx context.Context) {
 	g := s.quality
 	for {
 		g.mu.Lock()
+		if ctx.Err() == nil {
+			g.claim()
+		}
 		if len(g.jobs) == 0 || ctx.Err() != nil || g.broken {
 			g.mu.Unlock()
 			return
@@ -96,7 +105,7 @@ func (s *Server) drainQuality(ctx context.Context) {
 			continue
 		}
 		r.State = "testing"
-		r.Started = time.Now()
+		r.Started = g.now().UTC()
 		g.state.Records[j.target.key()] = r
 		run, cancel := context.WithCancel(ctx)
 		g.stop = cancel
@@ -107,6 +116,7 @@ func (s *Server) drainQuality(ctx context.Context) {
 		g.refresh()
 		g.mu.Lock()
 		g.stop = nil
+		g.settle(j.batch)
 		g.finish(j, summary, why)
 		g.mu.Unlock()
 	}
@@ -118,12 +128,12 @@ func (g *qualityGuard) finish(j qualityJob, summary fingerprint.Summary, why str
 	if r.State == "isolated" && r.Batch == j.batch {
 		return
 	}
-	if g.broken || r.Batch != j.batch || r.State != "testing" || r.Version != t.Version || !g.managed(t) {
+	if g.broken || r.Expected != g.state.Expected || r.Batch != j.batch || r.State != "testing" || r.Version != t.Version || !g.managed(t) {
 		g.event(t.alias() + " · 已忽略失效批次")
 		g.save()
 		return
 	}
-	r.Checked = time.Now()
+	r.Checked = g.now().UTC()
 	r.ElapsedMS = r.Checked.Sub(r.Started).Milliseconds()
 	r.Summary = summary
 	r.State = g.detector.Decide(r.Expected, summary)
@@ -153,6 +163,9 @@ func (g *qualityGuard) restore(id, batch string) bool {
 		}
 		r := g.state.Records[t.key()]
 		if r.Batch != batch || r.State != "restore" || r.Version != t.Version || r.Expected != g.state.Expected || g.detector.Decide(r.Expected, r.Summary) != "passed" {
+			return false
+		}
+		if g.state.Periodic && (r.Checked.After(g.now()) || !g.now().Before(g.deadline(r))) {
 			return false
 		}
 		delete(g.state.Blocked, t.ID)

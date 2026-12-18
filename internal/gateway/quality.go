@@ -31,6 +31,7 @@ type qualityTarget struct {
 }
 
 type qualityRecord struct {
+	Trigger   string
 	Summary   fingerprint.Summary
 	Started   time.Time
 	ElapsedMS int64
@@ -40,6 +41,8 @@ type qualityRecord struct {
 }
 
 type qualityState struct {
+	qualitySchedule
+	Charges         []probeCharge
 	Retention       int
 	Incomplete      bool
 	StopGeneration  string
@@ -103,9 +106,22 @@ func newQuality(path string, notify func(string)) *qualityGuard {
 	} else if err != nil || json.Unmarshal(b, &g.state) != nil || g.state.Schema != 1 || g.state.Selected == nil || g.state.Blocked == nil || g.state.Records == nil {
 		g.fault()
 	} else {
+		for i, c := range g.state.Charges {
+			if c.Reserved {
+				g.state.Charges[i].At = g.now().UTC()
+				g.state.Charges[i].Reserved = false
+			}
+		}
 		g.cancelAll()
 	}
 	if !g.broken {
+		if g.state.Hours == 0 && !g.state.Periodic {
+			g.state.qualitySchedule = qualitySchedule{Hours: 24, Lead: 10, Limit: 30}
+		}
+		if !g.state.qualitySchedule.valid() {
+			g.fault()
+			return g
+		}
 		if g.state.Retention <= 0 {
 			g.state.Retention = 30
 		}
@@ -183,6 +199,12 @@ func (g *qualityGuard) reconcile(ts []qualityTarget) {
 	if g.broken {
 		return
 	}
+	if g.state.Periodic && g.detector != nil {
+		select {
+		case g.wake <- struct{}{}:
+		default:
+		}
+	}
 	changed := false
 	keep := map[string]bool{}
 	for _, t := range ts {
@@ -219,7 +241,7 @@ func (g *qualityGuard) reconcile(ts []qualityTarget) {
 func (g *qualityGuard) count() int {
 	ids := map[string]bool{}
 	for _, t := range g.targets {
-		if g.managed(t) && g.state.Blocked[t.ID] == "" && g.state.Records[t.key()].State == "passed" {
+		if g.managed(t) && g.state.Blocked[t.ID] == "" && g.current(t.key()) {
 			ids[t.ID] = true
 		}
 	}
@@ -233,7 +255,7 @@ func (g *qualityGuard) isolate(t qualityTarget, reason string) {
 		for _, item := range g.targets {
 			if item.ID == t.ID && item.key() == k {
 				r.State = "isolated"
-				r.Checked = time.Now()
+				r.Checked = g.now().UTC()
 				r.Reason = reason
 				g.state.Records[k] = r
 			}
@@ -274,7 +296,7 @@ func (g *qualityGuard) valid(a *qualityPermit) bool {
 	t := a.target
 	r := g.state.Records[t.key()]
 	return !g.broken && g.managed(t) && r.Batch == a.batch && r.Version == t.Version && r.Expected == g.state.Expected &&
-		((a.probe && r.State == "testing") || (!a.probe && r.State == "passed" && g.state.Blocked[t.ID] == ""))
+		((a.probe && r.State == "testing") || (!a.probe && g.current(t.key()) && g.state.Blocked[t.ID] == ""))
 }
 func (g *qualityGuard) bind(ctx context.Context, t qualityTarget, batch string, probe bool) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -377,6 +399,9 @@ func (a *qualityPermit) authorize(ctx context.Context, p provider.Provider, mode
 	a.marker = filepath.Join(g.path+".initialized", a.target.ID+"."+batchID())
 	if steady.WriteFile(a.marker, []byte("in flight"), 0600) != nil {
 		g.fault()
+		return false
+	}
+	if !g.charge(a) {
 		return false
 	}
 	a.sent = true

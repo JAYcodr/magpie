@@ -101,6 +101,7 @@ func (s *Server) QualityHandler(ctx context.Context, path, host, secret, clientK
 }
 
 type qualityAction struct {
+	Schedule                           *qualitySchedule
 	Source                             string
 	Since, Until                       time.Time
 	Retention                          int
@@ -141,6 +142,22 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 			http.Error(w, "请选择可用型号", 400)
 			return
 		}
+		if in.Schedule != nil {
+			if !in.Schedule.valid() || in.Retention < 1 || in.Retention > 3650 {
+				g.mu.Unlock()
+				http.Error(w, "请检查周期、提前窗口、预算和保留天数", 400)
+				return
+			}
+			if g.state.Periodic && !in.Schedule.Periodic {
+				for _, r := range g.state.Records {
+					if r.Trigger == "periodic" && r.State == "testing" {
+						g.cancelAll()
+						break
+					}
+				}
+			}
+			g.state.qualitySchedule = *in.Schedule
+		}
 		if g.state.Enabled && !in.Enabled {
 			g.stopTasks()
 		}
@@ -177,6 +194,8 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 		http.Error(w, "unknown action", 400)
 		return
 	}
+	count := g.count()
+	periodic, other, next := g.usage()
 	type row struct {
 		qualityTarget
 		Managed bool
@@ -195,7 +214,7 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 			}
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"state": g.state, "broken": g.broken, "rows": rows, "models": models, "covered": covered, "count": g.count(), "engine": fingerprint.Engine, "built": fingerprint.Built, "demo": demo})
+	payload, _ := json.Marshal(map[string]any{"state": g.state, "broken": g.broken, "rows": rows, "models": models, "covered": covered, "count": count, "periodic": periodic, "other": other, "next": next, "engine": fingerprint.Engine, "built": fingerprint.Built, "demo": demo})
 	g.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(payload)

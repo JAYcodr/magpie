@@ -23,3 +23,7 @@ Before a signed send the permit creates a private marker. A write failure leaves
 ## Evidence
 
 [quality_history.go](../../internal/gateway/quality_history.go) stores a separate SQLite timeline beside the state file. The admin export accepts Source (eight characters), Batch and a UTC Since inclusive / Until exclusive interval. A permit records one gateway dispatch at most. A second authorization increments blocked replays. A mapped 529 alone never trips the breaker. Unknown external retries remain null. TestQualityAuditReplay and TestQualityAuditUnavailable cover missing history on the old path and independence of quarantine from audit writes.
+
+## Periodic checks
+
+[quality_period.go](../../internal/gateway/quality_period.go) checks eligibility under the guard mutex at selection, before dispatch and in the count. Expiry is persistent. A minute tick wakes the existing serial worker. It claims only one due source and persists three reservations before a periodic batch starts. Dispatch converts a reservation into a timestamp. Unused reservations are removed at completion or conservatively charged on startup. Explicit and inventory probes are counted separately. TestQualityDeadline covers missing and expired timestamps. TestQualityPeriodicBudget exercises insufficient capacity and second-question isolation.

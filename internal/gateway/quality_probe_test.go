@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/fingerprint"
@@ -187,9 +188,24 @@ func TestQualityCodexResponses(t *testing.T) {
 	g.refresh()
 	g.refresh()
 	s.drainQuality(context.Background())
+	now := time.Now().UTC()
+	g.now = func() time.Time { return now }
+	g.state.Periodic = true
+	now = now.Add(23*time.Hour + 49*time.Minute)
+	s.drainQuality(context.Background())
+	mu.Lock()
+	if calls["acct-1"] != 3 || calls["acct-2"] != 3 {
+		t.Error("early dispatch")
+	}
+	mu.Unlock()
+	now = now.Add(time.Minute)
+	g.refresh()
+	g.refresh()
+	s.drainQuality(context.Background())
+	s.drainQuality(context.Background())
 	mu.Lock()
 	defer mu.Unlock()
-	if calls["acct-1"] != 3 || calls["acct-2"] != 3 || g.count() != 2 {
+	if calls["acct-1"] != 6 || calls["acct-2"] != 6 || g.count() != 2 {
 		t.Fatalf("calls %d/%d, accepted %d events %v", calls["acct-1"], calls["acct-2"], g.count(), g.state.Events)
 	}
 }

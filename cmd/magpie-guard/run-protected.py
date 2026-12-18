@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a foreground task on macOS in a linked, detached Git worktree."""
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,15 @@ def check(state):
     snapshot = json.loads(state.read_bytes())
     if snapshot["Schema"] != 1 or not snapshot["Enabled"]:
         raise ValueError("guard disabled")
-    if not any(r["State"] == "passed" for r in snapshot["Records"].values()):
+    def eligible(record):
+        if record["State"] != "passed":
+            return False
+        if not snapshot.get("Periodic"):
+            return True
+        checked = datetime.fromisoformat(record["Checked"].replace("Z", "+00:00"))
+        return checked <= datetime.now(timezone.utc) < checked + timedelta(hours=snapshot["Hours"])
+
+    if not any(eligible(r) for r in snapshot["Records"].values()):
         raise ValueError("no eligible source")
     stop = state.with_suffix(".json.stop")
     return snapshot.get("StopGeneration", ""), stop.read_bytes() if stop.exists() else b""
