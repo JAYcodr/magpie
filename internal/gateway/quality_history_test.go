@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/yetone/magpie/internal/provider"
 	"net/http"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 func TestQualityAuditCreated(t *testing.T) {
@@ -74,5 +75,52 @@ func TestQualityAuditUnavailable(t *testing.T) {
 	keyedPost(t, s, "guarded/m", a.pin)
 	if !g.state.Incomplete || newQuality(g.path, nil).state.Blocked[a.ID] == "" {
 		t.Fatal("lost quarantine or warning")
+	}
+}
+
+func TestQualityWireFacts(t *testing.T) {
+	for _, tc := range []struct {
+		raw, code string
+		trip      bool
+	}{
+		{`{"type":"error","error":{"code":"overloaded_error","message":"529"}}`, "overloaded_error", false},
+		{`{"error":{"message":"private@example.invalid","status":529}}`, "529", true},
+		{`{"type":"response.output_text.delta","delta":"529"}`, "", false},
+	} {
+		a := &qualityPermit{}
+		a.evidence.HTTP = 200
+		if a.inspect([]byte(tc.raw)) != tc.trip || a.evidence.ErrorCode != tc.code || a.evidence.HTTP != 200 {
+			t.Error(tc)
+		}
+	}
+}
+
+func TestQualityReplayWindow(t *testing.T) {
+	_, g, a, _ := qualityFixture(t, func(http.ResponseWriter, *http.Request) {})
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	reject := func() {
+		ctx, end := g.bind(context.Background(), a, g.state.Records[a.key()].Batch, false)
+		p := permitOf(ctx)
+		p.sent = true
+		p.evidence.HTTP = 503
+		p.evidence.Mapped = 529
+		p.authorize(ctx, provider.Provider{}, "m")
+		end()
+	}
+	reject()
+	now = now.Add(5 * time.Minute)
+	reject()
+	if len(g.state.Events) != 0 {
+		t.Fatal("counted outside window")
+	}
+	reject()
+	reject()
+	if len(g.state.Events) != 1 || len(g.state.Blocked) != 0 {
+		t.Fatal(g.state.Events)
+	}
+	var out bytes.Buffer
+	if err := g.export(&out, qualityAction{}, g.cutoff()); err != nil || bytes.Count(out.Bytes(), []byte(`"Synthetic":true`)) != 4 || bytes.Contains(out.Bytes(), []byte(firstKey)) {
+		t.Fatal(err, out.String())
 	}
 }

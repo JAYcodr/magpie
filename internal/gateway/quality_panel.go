@@ -53,6 +53,7 @@ func (s *Server) QualityHandler(ctx context.Context, path, host, secret, clientK
 			case <-ctx.Done():
 				return
 			case <-timer.C:
+				g.trimEvidence()
 			case <-changed:
 			}
 			g.refresh()
@@ -198,12 +199,13 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 	periodic, other, next := g.usage()
 	type row struct {
 		qualityTarget
-		Managed bool
-		Record  qualityRecord
+		Managed  bool
+		Record   qualityRecord
+		Baseline qualityRecord
 	}
 	rows := []row{}
 	for _, t := range g.targets {
-		rows = append(rows, row{t, g.managed(t), g.state.Records[t.key()]})
+		rows = append(rows, row{t, g.managed(t), g.state.Records[t.key()], g.state.Baselines[t.key()]})
 	}
 	var models, covered []string
 	if g.detector != nil {

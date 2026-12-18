@@ -12,13 +12,15 @@ import (
 
 // Only allowlisted metadata enters history. Never persist a wire message or URL.
 type qualityEvidence struct {
-	Time                                                         time.Time
-	Source, Batch, Kind, Model, Actual                           string
-	Request, Protocol, Class, ErrorCode, Terminal                string
-	Attempt, Question, HTTP, Mapped, BlockedReplays              any
-	Synthetic, Verified, Delivered, ClientRetries, VendorRetries any
-	ElapsedMS                                                    int64
-	Result                                                       any
+	RetryLayer, Stage, Disposition                                   string
+	Retries, SwitchedSource, SwitchedModel, ClientHTTP, ProxyRetries any
+	Time                                                             time.Time
+	Source, Batch, Kind, Model, Actual                               string
+	Request, Protocol, Class, ErrorCode, Terminal                    string
+	Attempt, Question, HTTP, Mapped, BlockedReplays                  any
+	Synthetic, Verified, Delivered, ClientRetries, VendorRetries     any
+	ElapsedMS                                                        int64
+	Result                                                           any
 }
 
 func (g *qualityGuard) history() (*sql.DB, error) {
@@ -34,7 +36,7 @@ func (g *qualityGuard) history() (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS evidence(at INTEGER, source TEXT, batch TEXT, payload TEXT);
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS evidence(at INTEGER, source TEXT, batch TEXT, payload TEXT);
  CREATE INDEX IF NOT EXISTS by_time ON evidence(at);
  CREATE INDEX IF NOT EXISTS by_source ON evidence(source,at);
  CREATE INDEX IF NOT EXISTS by_batch ON evidence(batch,at);`)
@@ -116,10 +118,27 @@ func (a *qualityPermit) record() {
 	g := a.guard
 	e := a.evidence
 	if !a.sent && a.status == 0 {
-		return
+		e.Class = "not_dispatched"
 	}
 	if a.sent {
 		e.Attempt = 1
+		e.Retries = 0
+		e.SwitchedSource = false
+		e.SwitchedModel = false
+	}
+	e.RetryLayer = "gateway"
+	e.Disposition = "single_source"
+	if !a.sent {
+		e.Disposition = "refused"
+	}
+	if a.replays > 0 {
+		e.Disposition = "replay_blocked"
+	}
+	if a.status == 529 {
+		e.Disposition = "isolated"
+	}
+	if e.Mapped == nil && a.status == 0 && e.Kind == "probe" {
+		e.Mapped = e.HTTP
 	}
 	e.Verified = a.sent
 	e.BlockedReplays = a.replays
@@ -146,5 +165,27 @@ func (a *qualityPermit) record() {
 			g.event(a.target.alias() + " · 重试异常，实际重发 0 次，已阻止至少 2 次")
 			g.save()
 		}
+	}
+}
+
+// Trim idle profiles even when no new request arrives.
+func (g *qualityGuard) trimEvidence() {
+	g.mu.Lock()
+	cutoff := g.cutoff()
+	g.mu.Unlock()
+	if _, err := os.Stat(g.path + ".audit"); os.IsNotExist(err) {
+		return
+	}
+	db, err := g.history()
+	if err == nil {
+		defer db.Close()
+		_, err = db.Exec("DELETE FROM evidence WHERE at < ?", cutoff)
+	}
+	if err != nil {
+		g.mu.Lock()
+		g.state.Incomplete = true
+		g.event("证据不完整，审计清理失败")
+		g.save()
+		g.mu.Unlock()
 	}
 }

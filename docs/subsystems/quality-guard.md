@@ -27,3 +27,7 @@ Before a signed send the permit creates a private marker. A write failure leaves
 ## Periodic checks
 
 [quality_period.go](../../internal/gateway/quality_period.go) checks eligibility under the guard mutex at selection, before dispatch and in the count. Expiry is persistent. A minute tick wakes the existing serial worker. It claims only one due source and persists three reservations before a periodic batch starts. Dispatch converts a reservation into a timestamp. Unused reservations are removed at completion or conservatively charged on startup. Explicit and inventory probes are counted separately. TestQualityDeadline covers missing and expired timestamps. TestQualityPeriodicBudget exercises insufficient capacity and second-question isolation.
+
+## Comparable passes
+
+[quality_compare.go](../../internal/gateway/quality_compare.go) keeps the last qualified observation separate from the active record. A previous batch is linked only if source, model, workspace, endpoint version, proxy digest and scoring policy match. The digest key lives in quality.json.local and is excluded from exports. Older profiles do not establish a baseline until the first successful new observation. TestQualityComparison supplies summary scores only. The phase-two results and rollback steps are in [the test report](../quality-evidence/phase2/results.md).

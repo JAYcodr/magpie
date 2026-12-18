@@ -37,6 +37,9 @@ func (g *qualityGuard) current(k string) bool {
 	r.State = "expired"
 	r.Reason = "已到期或缺少可信通过时间"
 	g.state.Records[k] = r
+	if !g.anyCurrent(now) {
+		g.event("无合格来源，资格已过期，业务请求暂停。")
+	}
 	g.save()
 	return false
 }
@@ -136,4 +139,14 @@ func (g *qualityGuard) charge(a *qualityPermit) bool {
 	g.state.Charges = append(g.state.Charges, probeCharge{Batch: a.batch, At: now})
 	g.save()
 	return !g.broken
+}
+
+func (g *qualityGuard) anyCurrent(now time.Time) bool {
+	for _, t := range g.targets {
+		r := g.state.Records[t.key()]
+		if g.managed(t) && g.state.Blocked[t.ID] == "" && r.State == "passed" && (!g.state.Periodic || !now.Before(r.Checked) && now.Before(g.deadline(r))) {
+			return true
+		}
+	}
+	return false
 }

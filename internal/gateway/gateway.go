@@ -4984,7 +4984,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		r, cands, leave = s.quality.selectOne(r, cands, requested)
 		defer leave()
 		if a := permitOf(r.Context()); a != nil {
-			defer func() { a.evidence.Mapped = call.Status }()
+			defer func() {
+				if call.Status != 0 {
+					a.evidence.Mapped = call.Status
+				}
+				if kept.sent {
+					a.evidence.ClientHTTP = 200
+				} else if call.Status >= 100 {
+					a.evidence.ClientHTTP = call.Status
+				}
+			}()
 		}
 		if len(cands) == 0 {
 			call.Status, call.Error = 403, "Quality guard: no verified source for this route"
@@ -6093,6 +6102,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			stop()
 		}
 		if a := permitOf(r.Context()); a != nil {
+			a.evidence.Delivered = hw.passing || kept.sent
 			if code, msg := a.failure(); code != 0 {
 				call.Status, call.Error = code, msg
 				if hw.passing || kept.sent {

@@ -9,7 +9,7 @@ section{background:white;padding:23px;border:1px solid #dbe4e5;border-radius:15p
 button,select{font:inherit;font-size:14px;background:white;border:1px solid #b6c8cc;border-radius:8px;padding:8px 13px;color:inherit;cursor:pointer}button:hover{background:#edf6f4}button.primary{background:#006755;color:white;border-color:#006755}button:disabled{opacity:.45;cursor:default}
 input{accent-color:#006755;width:16px;height:16px;vertical-align:middle;margin:0 7px 2px 0}
 .row{padding:16px 0;border-top:1px solid #e1e9e9}.row>div:first-child{min-width:200px}.row>div:nth-child(2){flex:1}
-#alert{border-left:5px solid #c04023;background:#fff0e9;color:#842a16;border-radius:9px;padding:14px 18px;font-weight:600}
+#alert{background:#fff0e9;color:#842a16;border-radius:9px;padding:14px 18px;font-weight:600}
 #count,.tag{background:#e1f4ed;color:#006755;border-radius:8px;padding:5px 11px;font-weight:600}.bad{color:#a62e18;background:#ffebe5}
 #events div{border-top:1px solid #e1e9e9;padding:10px 0;font-size:14px;font-variant-numeric:tabular-nums}
 #engine{font:12px ui-monospace,monospace;color:#45606c}#policy{margin-bottom:17px}#policy label{display:grid;gap:5px}select{min-width:190px;max-width:310px}
@@ -69,10 +69,11 @@ function render(){
  alert.hidden=false
  if(d.broken)alert.textContent='状态库异常，受保护路由已停止。请检查磁盘并重启。'
  else if(!d.models)alert.textContent='参考库不可用，请检查离线数据。'
- else if(blocked)alert.textContent=blocked+' 个来源已隔离　'+Object.values(s.Blocked)[0]+'　请检查服务并复检。'
+ else if(blocked)alert.textContent=blocked+' 个来源已隔离　'+Object.entries(s.Blocked).map(([id,why])=>id.slice(0,8)+' · '+why).join('　')+'　剩余合格来源 '+d.count+' 个。请查看证据或复检。'
+ else if(s.Events?.[0]?.includes('重试异常')||s.Events?.[0]?.includes('证据不足'))alert.textContent=s.Events[0]
  else if(s.Enabled&&!d.count)alert.textContent='暂无合格来源，业务请求已暂停。'
  else alert.hidden=true
- el('gap').textContent=s.Incomplete?'证据不完整，曾有审计写入失败。':'';const rows=el('rows');rows.replaceChildren()
+ el('gap').textContent=s.Incomplete?'证据不完整，请查看事件中的中断或存储错误。':'';const rows=el('rows');rows.replaceChildren()
  for(const t of targets()){
  const r=t.Record,entry=node('div','','row'),label=node('div'),box=node('input')
  box.type='checkbox';box.checked=chosen.has(t.ID);box.disabled=!t.On
@@ -80,10 +81,13 @@ function render(){
  label.append(box,node('b',t.Provider+' · '+t.ID.slice(0,8)),node('br'),node('small',t.Kind+'　→　'+t.Actual))
  const details=node('div'),blocked=s.Blocked?.[t.ID],status=!t.On?'原账号已关闭':blocked&&!['testing','restore','queued'].includes(r.State)?'已隔离':t.Managed?words[r.State]:'未受管'
  details.append(node('span',status,'tag '+(blocked||r.State==='paused'?'bad':'')),node('small','　'+(r.Reason||blocked||'')))
- if(r.Batch){const v=r.Summary;details.append(node('br'),node('small',[r.Batch.slice(0,8),r.Checked.startsWith('0001')?'':new Date(r.Checked).toLocaleString(),v.Prediction,v.Probability==null?'':(100*v.Probability).toFixed(3)+'%',v.Valid?v.Valid+' 题':''].filter(Boolean).join(' · ')))}
+ if(r.Batch){const v=r.Summary;details.append(node('br'),node('small',[r.Batch.slice(0,8),r.Checked.startsWith('0001')?'':new Date(r.Checked).toLocaleString(),v.Prediction,v.Probability==null?'':'闭集 '+v.Probability.toFixed(6),v.Valid?v.Valid+' 题':''].filter(Boolean).join(' · ')))}
+ if(r.Previous)details.append(node('br'),node('small','前次可比批次 '+r.Previous.slice(0,8)))
+ const base=t.Baseline
+ if(base?.Batch&&base.Batch!==r.Batch)details.append(node('br'),node('small','最近合格 '+base.Batch.slice(0,8)+' · '+base.Summary.Prediction+' · '+base.Summary.Probability?.toFixed(6)+' · '+new Date(base.Checked).toLocaleString()+(base.Batch===r.Previous?'':'（尚未确认可比）')))
  if(s.Periodic&&r.State==='passed')details.append(node('br'),node('small','到期 '+new Date(Date.parse(r.Checked)+s.Hours*3600000).toLocaleString()))
  entry.append(label,details)
- if(r.Batch){const view=node('button','查看证据');view.onclick=()=>{el('source').value=t.ID.slice(0,8);el('batch').value='';evidence(false)};entry.append(view)}
+ if(r.Batch){const view=node('button','查看证据');view.onclick=()=>{el('source').value=t.ID.slice(0,8);el('batch').value='';el('since').value='';el('until').value='';evidence(false)};entry.append(view)}
  if(t.Managed){const restore=r.State==='restore',btn=node('button',restore?'人工恢复':'复检');btn.disabled=dirty||['queued','testing'].includes(r.State);btn.onclick=()=>send(restore?'restore':'recheck',{ID:t.ID,Batch:r.Batch});entry.append(btn)}
  rows.append(entry)
  }
@@ -99,7 +103,9 @@ async function evidence(download){
  if(!res.ok)throw Error()
  const text=await res.text(),items=text.trim()?text.trim().split('\n').map(JSON.parse):[]
  if(download){const a=node('a');a.href=URL.createObjectURL(new Blob([text]));a.download='quality.jsonl';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);return}
- box.textContent=items.reverse().map(v=>[new Date(v.Time).toLocaleString(),v.Source,v.Batch,v.Kind,v.Question,'HTTP '+(v.HTTP??'未知'),'映射 '+(v.Mapped??'未知'),v.Class,v.ErrorCode,v.Terminal,v.Attempt?'重发 0 · 阻止 '+v.BlockedReplays:'',v.Result?JSON.stringify(v.Result):''].filter(Boolean).join(' · ')).join('\n')||'此范围没有记录，无法核实历史。'
+ const batches=new Set(items.filter(v=>v.Kind==='batch').map(v=>v.Batch))
+ const gap=items.some(v=>v.Result?.Previous&&!batches.has(v.Result.Previous))?'可比前测不在当前范围内，请扩大筛选范围或检查保留期限。\n':''
+ box.textContent=gap+items.reverse().map(v=>[new Date(v.Time).toLocaleString(),v.Source,v.Batch,v.Kind,v.Question?'第 '+v.Question+' 题':'',v.Kind==='batch'||v.Kind==='restore'?'':'HTTP '+(v.HTTP??'未知'),v.Mapped?'映射 '+v.Mapped:'',v.Class,v.ErrorCode,v.Terminal,v.Attempt?'重发 0 · 阻止 '+v.BlockedReplays:'',v.Result?[v.Result.Trigger,v.Result.Expected+' → '+(v.Result.Summary.Prediction||'无结论'),v.Result.Summary.Probability?.toFixed(6),v.Result.Reason,v.Result.Previous?'前测 '+v.Result.Previous:'',v.Result.After,'剩余 '+v.Result.Remaining].filter(Boolean).join(' · '):''].filter(Boolean).join(' · ')).join('\n')||'此范围没有记录，无法核实历史。'
  box.scrollIntoView({block:'nearest'})
  }catch{box.textContent='证据不完整，读取失败。'}
 }

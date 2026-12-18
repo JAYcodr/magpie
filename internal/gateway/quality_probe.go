@@ -42,6 +42,10 @@ func (g *qualityGuard) enqueue(action, id string) {
 		if r.State != "pending" {
 			r.Batch = batchID()
 		}
+		r.Before = r.State
+		r.Previous = ""
+		r.OK = 0
+		r.Generation = g.state.Generations[t.ID]
 		r.Trigger = action
 		r.State = "queued"
 		r.Reason = ""
@@ -126,9 +130,11 @@ func (g *qualityGuard) finish(j qualityJob, summary fingerprint.Summary, why str
 	t := j.target
 	r := g.state.Records[t.key()]
 	if r.State == "isolated" && r.Batch == j.batch {
+		g.batchEvidence(t, r)
 		return
 	}
-	if g.broken || r.Expected != g.state.Expected || r.Batch != j.batch || r.State != "testing" || r.Version != t.Version || !g.managed(t) {
+	if g.broken || r.Generation != g.state.Generations[t.ID] || r.Expected != g.state.Expected || r.Batch != j.batch || r.State != "testing" || r.Version != t.Version || r.Route != t.route || !g.managed(t) {
+		g.batchEvidence(t, qualityRecord{Batch: j.batch, Version: t.Version, Summary: summary, State: "stale", Reason: "已忽略失效批次"})
 		g.event(t.alias() + " · 已忽略失效批次")
 		g.save()
 		return
@@ -139,20 +145,30 @@ func (g *qualityGuard) finish(j qualityJob, summary fingerprint.Summary, why str
 	r.State = g.detector.Decide(r.Expected, summary)
 	if why != "" {
 		r.State = "paused"
-		r.Reason = why
+		r.Reason = "证据不足，" + why
 	} else if r.State == "paused" {
 		r.Reason = "证据不足，请复检"
 	}
+	g.compare(t, &r)
 	if r.State == "passed" && g.state.Blocked[t.ID] != "" {
 		r.State = "restore"
 		r.Reason = "复检通过，待人工恢复"
 	}
 	g.state.Records[t.key()] = r
 	if r.State == "isolated" {
-		g.isolate(t, "预期 "+r.Expected+"，疑似 "+summary.Prediction)
+		g.isolate(t, r.Reason)
+		g.batchEvidence(t, r)
 		return
 	}
-	g.event(fmt.Sprintf("%s · 预期 %s · 候选 %s · %s %s · 剩余 %d 个，请在面板查看或复检", t.alias(), r.Expected, summary.Prediction, r.State, r.Reason, g.count()))
+	g.batchEvidence(t, r)
+	if r.State == "paused" && g.count() == 0 {
+		g.event("无合格来源，业务请求暂停。")
+	}
+	if r.Trigger == "periodic" && r.State == "passed" {
+		g.save()
+		return
+	}
+	g.alert(t.ID+r.State+summary.Prediction, fmt.Sprintf("%s · 预期 %s · 候选 %s · %s %s · 剩余 %d 个，请在面板查看或复检", t.alias(), r.Expected, summary.Prediction, r.State, r.Reason, g.count()))
 	g.save()
 }
 
@@ -162,7 +178,7 @@ func (g *qualityGuard) restore(id, batch string) bool {
 			continue
 		}
 		r := g.state.Records[t.key()]
-		if r.Batch != batch || r.State != "restore" || r.Version != t.Version || r.Expected != g.state.Expected || g.detector.Decide(r.Expected, r.Summary) != "passed" {
+		if r.Batch != batch || r.State != "restore" || r.Version != t.Version || r.Route != t.route || r.Expected != g.state.Expected || g.detector.Decide(r.Expected, r.Summary) != "passed" {
 			return false
 		}
 		if g.state.Periodic && (r.Checked.After(g.now()) || !g.now().Before(g.deadline(r))) {
@@ -173,6 +189,7 @@ func (g *qualityGuard) restore(id, batch string) bool {
 		r.Reason = "人工恢复"
 		g.state.Records[t.key()] = r
 		g.event(t.alias() + " · 已人工恢复")
+		g.audit(qualityEvidence{Source: t.ID[:8], Kind: "restore", Batch: batch, Model: t.Model, Actual: t.Actual})
 		g.save()
 		return !g.broken
 	}
@@ -263,5 +280,11 @@ func (s *Server) qualityAsk(ctx context.Context, j qualityJob, ch lm.Challenge, 
 	if err != nil || len(raw) > maxQualityBody || q.Err() != nil || !permitOf(q).sent {
 		return "", errQuality
 	}
+	g.mu.Lock()
+	if r := g.state.Records[t.key()]; r.Batch == j.batch && r.State == "testing" {
+		r.OK++
+		g.state.Records[t.key()] = r
+	}
+	g.mu.Unlock()
 	return fingerprint.Text(raw)
 }

@@ -150,6 +150,7 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 	if strings.HasSuffix(req.URL.Path, "/responses") {
 		e.Protocol = "responses"
 	}
+	e.Stage = "transport"
 	res, err := p.Do(&one, req)
 	if err != nil {
 		a.transport(err)
@@ -161,6 +162,7 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 		}
 		return nil, err
 	}
+	e.Stage = "response"
 	e.HTTP = res.StatusCode
 	switch res.StatusCode {
 	case 529:
@@ -182,6 +184,7 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 		return nil, errQuality
 	}
 	if strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") && res.StatusCode < 400 {
+		e.Stage = "stream"
 		e.Terminal = "incomplete"
 		sc := bufio.NewScanner(res.Body)
 		sc.Buffer(nil, maxQualityBody)

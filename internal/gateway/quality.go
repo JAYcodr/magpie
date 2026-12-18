@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,10 +21,12 @@ import (
 	"github.com/yetone/magpie/internal/fingerprint"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 )
 
 type qualityTarget struct {
+	route                                      string
 	workspace                                  [32]byte
 	ID, Provider, Kind, Model, Actual, Version string
 	On                                         bool
@@ -31,16 +34,21 @@ type qualityTarget struct {
 }
 
 type qualityRecord struct {
-	Trigger   string
-	Summary   fingerprint.Summary
-	Started   time.Time
-	ElapsedMS int64
+	Generation              string
+	Route, Previous, Before string
+	OK                      int
+	Trigger                 string
+	Summary                 fingerprint.Summary
+	Started                 time.Time
+	ElapsedMS               int64
 
 	Version, Expected, State, Reason, Batch string
 	Checked                                 time.Time
 }
 
 type qualityState struct {
+	Baselines   map[string]qualityRecord
+	Generations map[string]string
 	qualitySchedule
 	Charges         []probeCharge
 	Retention       int
@@ -56,6 +64,7 @@ type qualityState struct {
 }
 
 type qualityGuard struct {
+	localKey []byte
 	now      func() time.Time
 	replays  map[string][]time.Time
 	detector *fingerprint.Detector
@@ -125,6 +134,22 @@ func newQuality(path string, notify func(string)) *qualityGuard {
 		if g.state.Retention <= 0 {
 			g.state.Retention = 30
 		}
+		if g.state.Baselines == nil {
+			g.state.Baselines = map[string]qualityRecord{}
+		}
+		if g.state.Generations == nil {
+			g.state.Generations = map[string]string{}
+		}
+		key, err := os.ReadFile(path + ".local")
+		if errors.Is(err, os.ErrNotExist) {
+			key = []byte(batchID())
+			err = steady.WriteFile(path+".local", key, 0600)
+		}
+		if err != nil || len(key) < 16 {
+			g.fault()
+			return g
+		}
+		g.localKey = key
 		g.recoverUnfinished()
 	}
 	return g
@@ -146,20 +171,10 @@ func (g *qualityGuard) save() {
 		g.fault()
 	}
 }
-func (g *qualityGuard) event(msg string) {
-	now := g.now()
-	if now.Sub(g.recent[msg]) < 5*time.Minute {
-		return
-	}
-	g.recent[msg] = now
-	g.state.Events = append([]string{now.Format("01-02 15:04:05") + "  " + msg}, g.state.Events...)
-	g.state.Events = g.state.Events[:min(60, len(g.state.Events))]
-	if g.notify != nil {
-		go g.notify(msg)
-	}
-}
+func (g *qualityGuard) event(msg string) { g.alert(msg, msg) }
 
-func inventory() []qualityTarget {
+func (g *qualityGuard) inventory() []qualityTarget {
+	cfg := settings.Shared()
 	var out []qualityTarget
 	seen := map[string]string{}
 	workspaces := map[string][32]byte{}
@@ -178,7 +193,25 @@ func inventory() []qualityTarget {
 				actual := p.OwnModelID(m)
 				workspace := workspaces[a.User]
 				version := qualityHash(string(workspace[:]), fingerprint.Built, fingerprint.Engine, actual, p.Base(provider.Chat), p.Base(provider.Responses), p.Base(provider.Anthropic), seen[a.User])
-				out = append(out, qualityTarget{workspace: workspace, ID: qualityHash(a.Provider, a.Kind, a.ID), Kind: a.Kind, Provider: a.Provider, Model: m, Actual: actual, On: a.On, Version: version, pin: a.Pin})
+				account := a.ID
+				if a.User != "" {
+					account = strings.ToLower(strings.TrimSpace(a.User))
+				}
+				choice := cfg.ModelProxies[p.ID+"/"+m]
+				if choice == "" {
+					choice = p.AccountProxies[account]
+					if choice == "" {
+						choice = p.Proxy
+					}
+				}
+				if choice == "" || choice == provider.ModelProxyGlobal {
+					choice = cfg.Proxy
+				}
+				addr, resolved := settings.ResolveProxy(choice)
+				mac := hmac.New(sha256.New, g.localKey)
+				_ = json.NewEncoder(mac).Encode([]any{"strict-v1", fingerprint.Threshold, choice, addr, resolved, os.Getenv("HTTPS_PROXY"), os.Getenv("HTTP_PROXY"), os.Getenv("NO_PROXY")})
+				route := hex.EncodeToString(mac.Sum(nil))
+				out = append(out, qualityTarget{route: route, workspace: workspace, ID: qualityHash(a.Provider, a.Kind, a.ID), Kind: a.Kind, Provider: a.Provider, Model: m, Actual: actual, On: a.On, Version: version, pin: a.Pin})
 			}
 		}
 	}
@@ -190,7 +223,7 @@ func (g *qualityGuard) managed(t qualityTarget) bool {
 func (g *qualityGuard) refresh() {
 	g.scan.Lock()
 	defer g.scan.Unlock()
-	g.reconcile(inventory())
+	g.reconcile(g.inventory())
 }
 func (g *qualityGuard) reconcile(ts []qualityTarget) {
 	g.mu.Lock()
@@ -214,10 +247,15 @@ func (g *qualityGuard) reconcile(ts []qualityTarget) {
 		k := t.key()
 		keep[k] = true
 		old := g.state.Records[k]
-		if old.Version == t.Version && old.Expected == g.state.Expected {
+		if old.Version == t.Version && old.Expected == g.state.Expected && (old.Route == "" || old.Route == t.route) {
+			if old.Route == "" && t.route != "" {
+				old.Route = t.route
+				g.state.Records[k] = old
+				changed = true
+			}
 			continue
 		}
-		g.state.Records[k] = qualityRecord{Version: t.Version, Expected: g.state.Expected, State: "pending", Batch: batchID()}
+		g.state.Records[k] = qualityRecord{Route: t.route, Version: t.Version, Expected: g.state.Expected, State: "pending", Batch: batchID()}
 		changed = true
 	}
 	for k := range g.state.Records {
@@ -249,11 +287,15 @@ func (g *qualityGuard) count() int {
 }
 
 func (g *qualityGuard) isolate(t qualityTarget, reason string) {
+	g.state.Generations[t.ID] = batchID()
 	g.state.Blocked[t.ID] = reason
 	g.stopTasks()
 	for k, r := range g.state.Records {
 		for _, item := range g.targets {
 			if item.ID == t.ID && item.key() == k {
+				if r.State == "testing" {
+					r.ElapsedMS = g.now().Sub(r.Started).Milliseconds()
+				}
 				r.State = "isolated"
 				r.Checked = g.now().UTC()
 				r.Reason = reason
@@ -267,7 +309,7 @@ func (g *qualityGuard) isolate(t qualityTarget, reason string) {
 		}
 	}
 	n := g.count()
-	g.event(fmt.Sprintf("%s %s，已隔离。剩余合格来源 %d 个。请在面板复检。", t.alias(), reason, n))
+	g.alert(t.ID+"isolated"+g.state.Records[t.key()].Summary.Prediction+strings.Split(reason, "，")[0], fmt.Sprintf("%s %s，已隔离。剩余合格来源 %d 个。请在面板复检。", t.alias(), reason, n))
 	if n == 0 {
 		g.event("无合格来源，受保护任务已停止。")
 	}
@@ -295,7 +337,7 @@ func permitOf(ctx context.Context) *qualityPermit {
 func (g *qualityGuard) valid(a *qualityPermit) bool {
 	t := a.target
 	r := g.state.Records[t.key()]
-	return !g.broken && g.managed(t) && r.Batch == a.batch && r.Version == t.Version && r.Expected == g.state.Expected &&
+	return !g.broken && g.managed(t) && r.Batch == a.batch && r.Version == t.Version && r.Route == t.route && r.Expected == g.state.Expected &&
 		((a.probe && r.State == "testing") || (!a.probe && g.current(t.key()) && g.state.Blocked[t.ID] == ""))
 }
 func (g *qualityGuard) bind(ctx context.Context, t qualityTarget, batch string, probe bool) (context.Context, func()) {
@@ -346,6 +388,7 @@ func (g *qualityGuard) selectOne(r *http.Request, cs []candidate, requested stri
 			return r.WithContext(ctx), []candidate{c}, end
 		}
 	}
+	g.audit(qualityEvidence{Kind: "refusal", Request: batchID(), Class: "no_eligible_source", Mapped: 403, Verified: false})
 	g.event("没有符合范围和预期模型的来源，请检查账号并复检。")
 	g.save()
 	return r, nil, func() {}
@@ -366,6 +409,10 @@ func (a *qualityPermit) fail(code int, msg string) {
 			reason = "上游结构化 529"
 		}
 		g.isolate(a.target, reason)
+		if a.probe {
+			g.event(fmt.Sprintf("%s · 第 %v 题熔断，批次中断，未判定型号", a.target.alias(), a.evidence.Question))
+			g.save()
+		}
 		return
 	}
 	g.event(a.target.alias() + " · " + msg)
@@ -401,7 +448,8 @@ func (a *qualityPermit) authorize(ctx context.Context, p provider.Provider, mode
 		g.fault()
 		return false
 	}
-	if !g.charge(a) {
+	// Writing the marker may have crossed the eligibility deadline.
+	if ctx.Err() != nil || !g.valid(a) || !g.charge(a) {
 		return false
 	}
 	a.sent = true
@@ -448,7 +496,8 @@ func (g *qualityGuard) recoverUnfinished() {
 			}
 		}
 		g.stopTasks()
-		g.event("上次分发未确认结束，已暂停受影响来源。")
+		g.state.Incomplete = true
+		g.event("上次分发未确认结束，证据不完整，已暂停受影响来源。")
 		g.save()
 		if g.broken || os.Remove(filepath.Join(dir, entry.Name())) != nil {
 			g.fault()
