@@ -46,9 +46,12 @@ with tempfile.TemporaryDirectory() as work:
 
         initial = control("status")
         assert initial["demo"] and not initial["state"]["Enabled"]
+        assert not initial["state"]["Periodic"]
+        assert [initial["state"][name] for name in ("Hours", "Lead", "Limit", "Retention")] == [24, 10, 30, 30]
         ids = [t["ID"] for t in initial["rows"]]
         assert len(ids) == 2
-        control("save", Enabled=True, Selected=ids, Model="gpt-5.6-sol", Expected="gpt-5.6-sol")
+        control("save", Enabled=True, Selected=ids, Retention=30,
+                Schedule=dict(Periodic=True, Hours=24, Lead=10, Limit=30), Model="gpt-5.6-sol", Expected="gpt-5.6-sol")
         state = wait(lambda v: v["count"] == 1 and len(v["state"]["Blocked"]) == 1)
         isolated = next(iter(state["state"]["Blocked"]))
         assert state["state"]["Blocked"][isolated] == "HTTP 529"
@@ -68,6 +71,28 @@ with tempfile.TemporaryDirectory() as work:
                         {"model": "demo/gpt-5.6-sol", "messages": [{"role": "user", "content": "ping"}]},
                         {"Authorization": "Bearer " + key})
         assert response["choices"][0]["message"]["content"]
+        def history(**filters):
+            req = urllib.request.Request(url + "/control", json.dumps(dict(Action="export", **filters)).encode(),
+                                         {"Origin": url, "X-Quality-Admin": admin, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as stream:
+                data = stream.read().decode()
+                for private in [admin, key, *ids, (profile / "quality.json.local").read_text(), "ping", "Bearer ", "127.0.0.1"]:
+                    assert private not in data
+                return [json.loads(line) for line in data.splitlines()]
+
+        timeline = history()
+        probes = [e for e in timeline if e["Kind"] == "probe"]
+        assert len(probes) == len({e["Request"] for e in probes}) == 8
+        assert all(e["Retries"] == 0 and e["Attempt"] == 1 for e in probes)
+        failure, = [e for e in probes if e["HTTP"] == 529]
+        assert failure["Question"] == 2 and failure["Class"] == "http_529"
+        interrupted = history(Source=isolated[:8], Batch=failure["Batch"])
+        assert [e["HTTP"] for e in interrupted if e["Kind"] == "probe"] == [200, 529]
+        assert any(e["Kind"] == "restore" for e in timeline)
+        assert any(e["Kind"] == "business" and e["HTTP"] == 200 for e in timeline)
+        state = control("status")
+        assert state["state"]["Periodic"] and state["other"] == 8 and state["periodic"] == 0
+        print("PASS: audit privacy, filters, 8 independent probes, 1 business, no premature renewal")
         print("PASS: demo 529, stop generation, separate roles, recheck, manual recovery, business")
     finally:
         server.send_signal(signal.SIGINT)
