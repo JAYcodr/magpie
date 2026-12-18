@@ -698,7 +698,8 @@ type Call struct {
 
 // Server is the gateway.
 type Server struct {
-	client *http.Client
+	quality *qualityGuard
+	client  *http.Client
 	// videoHolds are the videos whose vendor asked to wait before their
 	// status is asked again (video_busy.go)
 	videoHolds videoHolds
@@ -4973,6 +4974,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			budgetLet()
 		}
 	}()
+	if s.quality != nil {
+		s.quality.refresh()
+		var leave func()
+		r, cands, leave = s.quality.selectOne(r, cands)
+		defer leave()
+		if len(cands) == 0 {
+			call.Status, call.Error = 403, "Quality guard: no verified source for this route"
+			failTo(w, kept, from, call.Status, call.Error)
+			return
+		}
+	}
 	for i := 0; i < len(cands); i++ {
 		if failedRow != nil {
 			failedRow()
@@ -6072,6 +6084,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}()
 			}
 			stop()
+		}
+		if a := permitOf(r.Context()); a != nil {
+			if code, msg := a.failure(); code != 0 {
+				call.Status, call.Error = code, msg
+				if hw.passing || kept.sent {
+					streamError(w, from, askedFor, code, msg)
+				} else {
+					failTo(w, kept, from, code, msg)
+				}
+				break
+			}
 		}
 		if handed.release != nil && handed.seat == c.laneSeat() {
 			// answered without asking (verifyHeld, restrictedHeld,
@@ -8295,6 +8318,9 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 	if _, err := keySlot(ctx); err != nil {
 		return nil, err
 	}
+	if permitOf(ctx) != nil {
+		return s.forwardOnce(ctx, p, to, path, body, in)
+	}
 	if sendingAsSent(ctx) {
 		// as the agent sent it, nothing refitted (plugin_as_sent.go) but
 		// for the image size the user set (image_shrink.go)
@@ -8928,6 +8954,9 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		sentUp(ctx, n, len(body))
 		res, err := p.Do(s.client, r)
 		return gotDown(ctx, res), err
+	}
+	if a := permitOf(ctx); a != nil {
+		return a.send(s.client, p, req, modelOf(body))
 	}
 	res, err := p.Do(s.client, saidBody(p, req, body))
 	// what comes back is counted as it is read, as what went is (#4456)
