@@ -8488,6 +8488,15 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 
 // forwardOnce is one request to the provider, as forward makes it.
 func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
+	if s.quality != nil && permitOf(ctx) == nil {
+		g := s.quality
+		g.mu.Lock()
+		deny := g.broken || g.state.Enabled || g.state.Blocked[qualityID(p)] != ""
+		g.mu.Unlock()
+		if deny {
+			return nil, errQuality
+		}
+	}
 	reqCtx := ctx
 	ctx = s.metered(p.Via(ctx), p, "")
 	body = deepseekToolPatterns(p, to, body)
@@ -8626,7 +8635,10 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// the user's own fields for the provider (#1604), last, so the
 		// body is as it goes out when they fill in what it lacks, and
 		// before it is signed
-		extra := p.WithExtraBody(body, conv)
+		extra := body
+		if a := permitOf(ctx); a == nil || !a.probe {
+			extra = p.WithExtraBody(body, conv)
+		}
 		if to == provider.Anthropic && !bytes.Equal(extra, body) {
 			// a thinking budget the user's fields put in is fitted to a
 			// model that thinks only adaptively as the agent's is, its

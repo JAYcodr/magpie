@@ -11,3 +11,7 @@ TestQualityInventoryToWire follows a listed pin to the second synthetic key on a
 ## Terminal errors
 
 An opted-in Server uses qualityGuard.selectOne before the candidate loop and qualityPermit.send after signing in forwardOnce. A permit is internal context state for one send. qualityStream buffers a single SSE event before exposing it. HTTP 529 and structured 529 errors revoke all permits of the source and persist its hash via steady.WriteFile. Earlier output and tools cannot be recalled. Failures of storage latch the entire guard closed. The app event list survives restart and qualityNotify asks macOS or Linux for a desktop notification without depending on a signed Wails host. No normal Server enables this by default.
+
+## Local scoring
+
+[QualityHandler](../../internal/gateway/quality_panel.go) serves a loopback-only profile of the same gateway. It restricts entry to HTTP Responses, Chat and model listing. Its admin actions require the random startup secret and same origin. Only this listener is protected. Inventory changes, a minute tick and request-time checks call reconcile. A job in [quality_probe.go](../../internal/gateway/quality_probe.go) pins a single plan member and calls forwardOnce with a fresh SDK body. No body, credential or answer is passed to a scoring site. JSON and complete SSE text feed strict Analyze. A successful recheck still needs a separate restore. See [detector.go](../../internal/fingerprint/detector.go) for coverage, the pinned hashes and the decision rule.

@@ -1430,3 +1430,5 @@ real `~/.codex`, `~/.claude`, `~/.config/gcloud` or `~/.config/magpie` files.
 Vertex AI's tests send Vertex AI, Google's token endpoint and IAM Credentials
 to a server of their own (`VertexForTest`). Check a change
 against real accounts in a sandbox HOME, as [Code standards](../code-standards.md#acceptance-criteria) describes.
+
+The [quality guard](quality-guard.md) checks the signed ChatGPT workspace against Login.CodexWorkspaceHash. This in-memory digest is excluded from the login JSON.

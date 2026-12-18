@@ -8,27 +8,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/yetone/magpie/internal/proc"
 	"net/http"
 	"os"
 	"runtime"
-
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/fingerprint"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/steady"
 )
 
 type qualityTarget struct {
+	workspace                                  [32]byte
 	ID, Provider, Kind, Model, Actual, Version string
 	On                                         bool
 	pin                                        string
 }
 
 type qualityRecord struct {
+	Summary   fingerprint.Summary
+	Started   time.Time
+	ElapsedMS int64
+
 	Version, Expected, State, Reason, Batch string
 	Checked                                 time.Time
 }
@@ -44,6 +49,11 @@ type qualityState struct {
 }
 
 type qualityGuard struct {
+	detector *fingerprint.Detector
+	jobs     []qualityJob
+	wake     chan struct{}
+	stop     context.CancelFunc
+
 	mu      sync.Mutex
 	scan    sync.Mutex
 	path    string
@@ -79,13 +89,15 @@ func (t qualityTarget) key() string   { return qualityHash(t.ID, t.Model) }
 func (t qualityTarget) alias() string { return t.Provider + " · " + t.ID[:8] }
 
 func newQuality(path string, notify func(string)) *qualityGuard {
-	g := &qualityGuard{path: path, notify: notify, recent: map[string]time.Time{}, active: map[*qualityPermit]context.CancelFunc{}}
+	g := &qualityGuard{wake: make(chan struct{}, 1), path: path, notify: notify, recent: map[string]time.Time{}, active: map[*qualityPermit]context.CancelFunc{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) && os.Mkdir(path+".initialized", 0700) == nil {
 		g.state = qualityState{Schema: 1, Selected: map[string]bool{}, Blocked: map[string]string{}, Records: map[string]qualityRecord{}}
 		g.save()
 	} else if err != nil || json.Unmarshal(b, &g.state) != nil || g.state.Schema != 1 || g.state.Selected == nil || g.state.Blocked == nil || g.state.Records == nil {
 		g.fault()
+	} else {
+		g.cancelAll()
 	}
 	return g
 }
@@ -121,11 +133,13 @@ func (g *qualityGuard) event(msg string) {
 func inventory() []qualityTarget {
 	var out []qualityTarget
 	seen := map[string]string{}
+	workspaces := map[string][32]byte{}
 	for _, l := range provider.Logins("codex") {
 		seen[l.User] = l.Seen.UTC().String()
+		workspaces[l.User] = l.CodexWorkspaceHash()
 	}
 	for _, p := range provider.All() {
-		if p.IsRemoteMagpie() || p.IsPlugin() {
+		if p.IsRemoteMagpie() || p.IsPlugin() || p.Account != nil && p.Account.Agent != "codex" || p.Responses == "" && p.Chat == "" {
 			continue
 		}
 		accounts := listAccounts([]provider.Provider{p}, [][]catalog.Model{modelsListed(p, nil)}, nil, true, nil)
@@ -133,8 +147,9 @@ func inventory() []qualityTarget {
 			models, _ := a.Models.([]string)
 			for _, m := range models {
 				actual := p.OwnModelID(m)
-				version := qualityHash(actual, p.Base(provider.Chat), p.Base(provider.Responses), p.Base(provider.Anthropic), seen[a.User])
-				out = append(out, qualityTarget{ID: qualityHash(a.Provider, a.Kind, a.ID), Kind: a.Kind, Provider: a.Provider, Model: m, Actual: actual, On: a.On, Version: version, pin: a.Pin})
+				workspace := workspaces[a.User]
+				version := qualityHash(string(workspace[:]), fingerprint.Built, fingerprint.Engine, actual, p.Base(provider.Chat), p.Base(provider.Responses), p.Base(provider.Anthropic), seen[a.User])
+				out = append(out, qualityTarget{workspace: workspace, ID: qualityHash(a.Provider, a.Kind, a.ID), Kind: a.Kind, Provider: a.Provider, Model: m, Actual: actual, On: a.On, Version: version, pin: a.Pin})
 			}
 		}
 	}
@@ -177,6 +192,9 @@ func (g *qualityGuard) reconcile(ts []qualityTarget) {
 		}
 	}
 	if changed {
+		if g.detector != nil {
+			g.enqueue("auto", "")
+		}
 		for a, cancel := range g.active {
 			if !g.valid(a) {
 				cancel()
@@ -201,7 +219,7 @@ func (g *qualityGuard) isolate(t qualityTarget, reason string) {
 		for _, item := range g.targets {
 			if item.ID == t.ID && item.key() == k {
 				r.State = "isolated"
-				r.Batch = batchID()
+				r.Checked = time.Now()
 				r.Reason = reason
 				g.state.Records[k] = r
 			}
@@ -252,11 +270,18 @@ func (g *qualityGuard) selectOne(r *http.Request, cs []candidate) (*http.Request
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.broken && !g.state.Enabled {
-		return r, cs, func() {}
+		var allowed []candidate
+		for _, c := range cs {
+			if g.state.Blocked[qualityID(c.p)] == "" {
+				allowed = append(allowed, c)
+			}
+		}
+		return r, allowed, func() {}
 	}
 	for _, c := range cs {
+		id := qualityID(c.p)
 		for _, t := range g.targets {
-			if qualityID(c.p) != t.ID || c.p.OwnModelID(c.model) != t.Actual || c.capped != nil {
+			if id != t.ID || c.p.OwnModelID(c.model) != t.Actual || c.capped != nil {
 				continue
 			}
 			batch := g.state.Records[t.key()].Batch
@@ -268,6 +293,7 @@ func (g *qualityGuard) selectOne(r *http.Request, cs []candidate) (*http.Request
 		}
 	}
 	g.event("没有符合范围和预期模型的来源，请检查账号并复检。")
+	g.save()
 	return r, nil, func() {}
 }
 
@@ -301,6 +327,7 @@ func (a *qualityPermit) failure() (int, string) {
 }
 func (a *qualityPermit) authorize(ctx context.Context, p provider.Provider, model string) bool {
 	g := a.guard
+	g.refresh()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if ctx.Err() != nil || a.sent || !g.valid(a) || qualityID(p) != a.target.ID || model != a.target.Actual {

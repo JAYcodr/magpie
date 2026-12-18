@@ -95,7 +95,8 @@ type Login struct {
 	// first is the saved account served in the place of the agent's own
 	// while it is signed out: Claude's (claudeStandIn), or a Codex one
 	// kept access token only (codexStandIn).
-	first bool
+	first         bool
+	workspaceHash [32]byte
 	// home is the other Codex folder a ChatGPT account is signed in to
 	// in, Codex's own there (codexHomeLogins): not one to switch ~/.codex to.
 	home string
@@ -1449,6 +1450,10 @@ func loginsNow(agent string) []Login {
 					auth = in.Auth
 				}
 			}
+			_, workspace := codexWho(auth)
+			if workspace != "" {
+				lg.workspaceHash = sha256.Sum256([]byte(workspace))
+			}
 			lg.Until = codexUntil(auth, time.Now())
 		}
 		if l.Agent == "claude" {
@@ -2235,3 +2240,7 @@ func claudeProfileKey(profile json.RawMessage) string {
 	}
 	return strings.ToLower(strings.TrimSpace(email)) + " " + org
 }
+
+// CodexWorkspaceHash lets the guard compare the final signed workspace
+// with its inventory without putting the workspace id in the panel.
+func (l Login) CodexWorkspaceHash() [32]byte { return l.workspaceHash }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net"
@@ -93,7 +94,15 @@ func (s *qualityStream) Read(p []byte) (int, error) {
 // This is the last step after signing. No authentication retry, redirect,
 // vendor fallback or second use of the permit can replay this request.
 func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http.Request, model string) (*http.Response, error) {
-	if !a.authorize(req.Context(), p, model) {
+	// The chosen key must actually sign the request. A custom header
+	// overriding authorization must never confer a pass on another key.
+	signed := p.Account == nil && p.Key != "" && req.Header.Get("Authorization") == "Bearer "+p.Key
+	if p.Account != nil {
+		ws := req.Header.Get("ChatGPT-Account-ID")
+		signed = p.Account.Agent == "codex" && ws != "" && sha256.Sum256([]byte(ws)) == a.target.workspace
+	}
+	if !signed || !a.authorize(req.Context(), p, model) {
+		a.fail(403, "quality guard: unverified destination or replay")
 		return nil, errQuality
 	}
 	one := *client
