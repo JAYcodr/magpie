@@ -4977,7 +4977,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if s.quality != nil {
 		s.quality.refresh()
 		var leave func()
-		r, cands, leave = s.quality.selectOne(r, cands)
+		requested := ""
+		if !isGroup {
+			requested = p.OwnModelID(model)
+		}
+		r, cands, leave = s.quality.selectOne(r, cands, requested)
 		defer leave()
 		if len(cands) == 0 {
 			call.Status, call.Error = 403, "Quality guard: no verified source for this route"

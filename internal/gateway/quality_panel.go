@@ -5,7 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"net/http"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -17,7 +17,7 @@ var qualityHTML []byte
 
 // QualityHandler is for a dedicated loopback Server. Never mount this panel
 // on the shared LAN mux. Install it once, before serving or editing providers.
-func (s *Server) QualityHandler(ctx context.Context, path, host, secret string, d *fingerprint.Detector, demo bool) http.Handler {
+func (s *Server) QualityHandler(ctx context.Context, path, host, secret, clientKey string, d *fingerprint.Detector, demo bool) http.Handler {
 	g := newQuality(path, qualityNotify)
 	g.detector = d
 	s.quality = g
@@ -73,7 +73,7 @@ func (s *Server) QualityHandler(ctx context.Context, path, host, secret string, 
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if host == "" || r.Host != host || secret == "" || r.Header.Get("Upgrade") != "" {
+		if host == "" || r.Host != host || secret == "" || clientKey == "" || clientKey == secret || r.Header.Get("Upgrade") != "" {
 			http.Error(w, "loopback HTTP only", 403)
 			return
 		}
@@ -88,10 +88,11 @@ func (s *Server) QualityHandler(ctx context.Context, path, host, secret string, 
 			}
 			g.control(w, r, demo)
 		case "/v1/responses", "/v1/chat/completions", "/v1/models":
-			if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Authorization") != "Bearer "+clientKey {
 				http.Error(w, "local client only", 403)
 				return
 			}
+			r.Header.Set("Authorization", "Bearer magpie")
 			business.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
@@ -122,10 +123,13 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 	}
 	switch in.Action {
 	case "save":
-		if in.Enabled && (in.Expected == "" || in.Model == "" || g.detector == nil) {
+		if in.Enabled && (g.detector == nil || !slices.Contains(g.detector.Models, in.Expected) || !slices.ContainsFunc(g.targets, func(t qualityTarget) bool { return t.Model == in.Model })) {
 			g.mu.Unlock()
 			http.Error(w, "请选择可用型号", 400)
 			return
+		}
+		if g.state.Enabled && !in.Enabled {
+			g.stopTasks()
 		}
 		g.state.Enabled = in.Enabled
 		g.state.All = in.All

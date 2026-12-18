@@ -15,3 +15,7 @@ An opted-in Server uses qualityGuard.selectOne before the candidate loop and qua
 ## Local scoring
 
 [QualityHandler](../../internal/gateway/quality_panel.go) serves a loopback-only profile of the same gateway. It restricts entry to HTTP Responses, Chat and model listing. Its admin actions require the random startup secret and same origin. Only this listener is protected. Inventory changes, a minute tick and request-time checks call reconcile. A job in [quality_probe.go](../../internal/gateway/quality_probe.go) pins a single plan member and calls forwardOnce with a fresh SDK body. No body, credential or answer is passed to a scoring site. JSON and complete SSE text feed strict Analyze. A successful recheck still needs a separate restore. See [detector.go](../../internal/fingerprint/detector.go) for coverage, the pinned hashes and the decision rule.
+
+## Interrupted work
+
+Before a signed send the permit creates a private marker. A write failure leaves that marker for recoverUnfinished, which quarantines an uncertain source at restart. A missing or unreadable state file after initialization closes the guard. The stop generation and side file are watched by [run-protected.py](../../cmd/magpie-guard/run-protected.py) for a foreground task in a detached worktree on macOS. See the [Chinese runbook and limits](../codex-quality-delivery.zh-CN.md).

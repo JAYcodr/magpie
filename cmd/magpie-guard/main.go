@@ -25,12 +25,14 @@ import (
 	"github.com/yetone/magpie/internal/fingerprint"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/steady"
 )
 
 func main() {
 	data := flag.String("data", "", "absolute directory with pinned offline data")
 	port := flag.Int("port", 0, "loopback port, 0 for a free port")
 	demo := flag.Bool("demo", false, "use a local two-key fake vendor in a new isolated HOME")
+	importModel := flag.String("import-model", "", "read Sub2API JSON from stdin and exit")
 	flag.Parse()
 	home := os.Getenv("HOME")
 	if !filepath.IsAbs(home) || os.Getenv("XDG_CONFIG_HOME") != filepath.Join(home, ".config") || os.Getenv("CODEX_HOME") != filepath.Join(home, ".codex") || os.Getenv("MAGPIE_NO_KEYCHAIN") != "1" || appdir.Config() != filepath.Join(home, ".config", "magpie") {
@@ -48,6 +50,15 @@ func main() {
 		log.Fatal("profile locked")
 	}
 	defer unlock()
+	if *importModel != "" {
+		if *demo {
+			log.Fatal("demo does not import accounts")
+		}
+		if err := importExport(os.Stdin, *importModel); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	d, err := fingerprint.Load(*data)
 	if err != nil {
 		log.Print("offline detector unavailable")
@@ -65,8 +76,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	key := rand.Text()
+	clientKey := rand.Text()
+	if err := steady.WriteFile(filepath.Join(root, "client.key"), []byte(clientKey), 0600); err != nil {
+		log.Fatal(err)
+	}
 	host := l.Addr().String()
-	handler := gateway.New().QualityHandler(ctx, filepath.Join(root, "quality.json"), host, key, d, *demo)
+	handler := gateway.New().QualityHandler(ctx, filepath.Join(root, "quality.json"), host, key, clientKey, d, *demo)
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() { <-ctx.Done(); srv.Close() }()
 	fmt.Printf("http://%s/#%s\n", host, key)

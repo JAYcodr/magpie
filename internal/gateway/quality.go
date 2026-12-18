@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type qualityRecord struct {
 }
 
 type qualityState struct {
+	StopGeneration  string
 	Schema          int
 	Enabled, All    bool
 	Expected, Model string
@@ -99,10 +101,14 @@ func newQuality(path string, notify func(string)) *qualityGuard {
 	} else {
 		g.cancelAll()
 	}
+	if !g.broken {
+		g.recoverUnfinished()
+	}
 	return g
 }
 func (g *qualityGuard) fault() {
 	g.broken = true
+	g.stopTasks()
 	for _, cancel := range g.active {
 		cancel()
 	}
@@ -215,6 +221,7 @@ func (g *qualityGuard) count() int {
 
 func (g *qualityGuard) isolate(t qualityTarget, reason string) {
 	g.state.Blocked[t.ID] = reason
+	g.stopTasks()
 	for k, r := range g.state.Records {
 		for _, item := range g.targets {
 			if item.ID == t.ID && item.key() == k {
@@ -239,6 +246,7 @@ func (g *qualityGuard) isolate(t qualityTarget, reason string) {
 }
 
 type qualityPermit struct {
+	marker      string
 	guard       *qualityGuard
 	target      qualityTarget
 	batch       string
@@ -262,11 +270,19 @@ func (g *qualityGuard) bind(ctx context.Context, t qualityTarget, batch string, 
 	ctx, cancel := context.WithCancel(ctx)
 	a := &qualityPermit{guard: g, target: t, batch: batch, probe: probe}
 	g.active[a] = cancel
-	return context.WithValue(ctx, qualityContext{}, a), func() { cancel(); g.mu.Lock(); delete(g.active, a); g.mu.Unlock() }
+	return context.WithValue(ctx, qualityContext{}, a), func() {
+		cancel()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		delete(g.active, a)
+		if a.marker != "" && !g.broken && os.Remove(a.marker) != nil {
+			g.fault()
+		}
+	}
 }
 
 // Select only after Magpie has applied pins, group ordering and key constraints.
-func (g *qualityGuard) selectOne(r *http.Request, cs []candidate) (*http.Request, []candidate, func()) {
+func (g *qualityGuard) selectOne(r *http.Request, cs []candidate, requested string) (*http.Request, []candidate, func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.broken && !g.state.Enabled {
@@ -281,7 +297,7 @@ func (g *qualityGuard) selectOne(r *http.Request, cs []candidate) (*http.Request
 	for _, c := range cs {
 		id := qualityID(c.p)
 		for _, t := range g.targets {
-			if id != t.ID || c.p.OwnModelID(c.model) != t.Actual || c.capped != nil {
+			if id != t.ID || requested != "" && requested != t.Actual || c.p.OwnModelID(c.model) != t.Actual || c.capped != nil {
 				continue
 			}
 			batch := g.state.Records[t.key()].Batch
@@ -333,6 +349,13 @@ func (a *qualityPermit) authorize(ctx context.Context, p provider.Provider, mode
 	if ctx.Err() != nil || a.sent || !g.valid(a) || qualityID(p) != a.target.ID || model != a.target.Actual {
 		return false
 	}
+	// A durable marker precedes the actual dispatch. If storage fails after
+	// a 529, a restart cannot silently return to the last passing snapshot.
+	a.marker = filepath.Join(g.path+".initialized", a.target.ID+"."+batchID())
+	if steady.WriteFile(a.marker, []byte("in flight"), 0600) != nil {
+		g.fault()
+		return false
+	}
 	a.sent = true
 	return true
 }
@@ -345,5 +368,43 @@ func qualityNotify(msg string) {
 		_ = proc.CommandContext(ctx, "/usr/bin/osascript", "-e", "on run argv", "-e", `display notification (item 1 of argv) with title "Magpie · Codex"`, "-e", "end run", "--", msg).Run()
 	case "linux":
 		_ = proc.CommandContext(ctx, "notify-send", "--", "Magpie · Codex", msg).Run()
+	}
+}
+
+func (g *qualityGuard) stopTasks() {
+	g.state.StopGeneration = batchID()
+	_ = steady.WriteFile(g.path+".stop", []byte(g.state.StopGeneration), 0600)
+}
+
+func (g *qualityGuard) recoverUnfinished() {
+	dir := g.path + ".initialized"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		g.fault()
+		return
+	}
+	for _, entry := range entries {
+		id, _, ok := strings.Cut(entry.Name(), ".")
+		if !ok || len(id) != 32 || entry.IsDir() {
+			g.fault()
+			return
+		}
+		if g.state.Blocked[id] == "" {
+			g.state.Blocked[id] = "上次分发中断，需复检"
+		}
+		for k, r := range g.state.Records {
+			if k == qualityHash(id, g.state.Model) {
+				r.State = "isolated"
+				r.Batch = batchID()
+				g.state.Records[k] = r
+			}
+		}
+		g.stopTasks()
+		g.event("上次分发未确认结束，已暂停受影响来源。")
+		g.save()
+		if g.broken || os.Remove(filepath.Join(dir, entry.Name())) != nil {
+			g.fault()
+			return
+		}
 	}
 }
