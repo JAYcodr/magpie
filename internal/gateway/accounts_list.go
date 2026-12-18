@@ -106,6 +106,13 @@ func (s *Server) accountsList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	out := listAccounts(ps, models, rows, withModels, scope)
+	writeJSON(w, 200, map[string]any{"object": "list", "data": out})
+}
+
+// listAccounts is also the private inventory for the quality guard. It never
+// has to send the account list, including login names, across a socket.
+func listAccounts(ps []provider.Provider, models [][]catalog.Model, rows map[string]map[string]any, withModels bool, scope *quotaScope) []listedAccount {
 	out := []listedAccount{}
 	for i, p := range ps {
 		on := accountsOnNow(p)
@@ -148,7 +155,7 @@ func (s *Server) accountsList(w http.ResponseWriter, r *http.Request) {
 			out = append(out, l)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"object": "list", "data": out})
+	return out
 }
 
 // queryYes says a query's yes: 1, true or yes.

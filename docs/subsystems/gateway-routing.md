@@ -6002,3 +6002,5 @@ go test -tags nogui ./internal/provider -run 'TestGroup|TestCodexCreditsSwitch|T
 
 The gateway's `TestMain` gives the package a home of its own, so these tests
 never read real providers or accounts.
+
+For the opt-in Codex guard and its wire trace see [quality guard](quality-guard.md).
