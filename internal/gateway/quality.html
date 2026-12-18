@@ -13,20 +13,25 @@ input{accent-color:#006755;width:16px;height:16px;vertical-align:middle;margin:0
 #count,.tag{background:#e1f4ed;color:#006755;border-radius:8px;padding:5px 11px;font-weight:600}.bad{color:#a62e18;background:#ffebe5}
 #events div{border-top:1px solid #e1e9e9;padding:10px 0;font-size:14px;font-variant-numeric:tabular-nums}
 #engine{font:12px ui-monospace,monospace;color:#45606c}#policy{margin-bottom:17px}#policy label{display:grid;gap:5px}select{min-width:190px;max-width:310px}
-</style>
+input[type=number],input[type=text],input[type=datetime-local]{width:auto;max-width:100%;height:34px;padding:6px;border:1px solid #b6c8cc;border-radius:6px} #timeline{max-height:340px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}</style>
 <main>
 <header><div><small>MAGPIE　/　安全与路由</small><h1>Codex 模型核验</h1><span id="engine"></span></div><div id="count"></div></header>
 <div id="alert" role="alert" hidden></div>
 <section>
 <div class="line" id="policy"><label>请求模型<select id="model"></select></label><label>预期上游型号<select id="expected"></select></label><label>检测范围<select id="scope"><option value="picked">仅勾选项</option><option value="all">全部 Codex，含新增账号</option></select></label></div>
 <div class="line"><label><input id="enabled" type="checkbox">开启保护及新增自动核验</label><span id="budget" class="note"></span><button class="primary" id="save">保存策略</button></div>
-<p class="note" id="help"></p>
+<label>审计保留天数 <input type="number" id="Retention" min="1" max="3650"></label><p class="note" id="help"></p>
 </section>
 <section>
 <div class="line"><h2>账号与密钥</h2><div><button id="selected">检测选中</button> <button id="all">检测全部受管项</button> <button id="cancel">中止检测</button></div></div>
 <div id="rows"></div>
 <small>每题最多 90 秒，全局串行。隔离覆盖该来源的所有模型。复检通过后请人工恢复。</small>
 </section>
+<section><h2>核验证据</h2><div id="gap" role="alert"></div>
+<div class="line"><label>来源别名 <input id="source" type="text" size="9"></label><label>批次 <input id="batch" type="text" size="15"></label>
+<label>从 <input type="datetime-local" id="since"></label><label>到 <input type="datetime-local" id="until"></label>
+<button id="view">查看证据</button><button id="download">导出 JSONL</button></div>
+<small>时间按本地时区显示。客户端、代理和供应商内部重试未知。导出时间为 UTC。</small><pre id="timeline"></pre></section>
 <section><h2>最近事件</h2><div id="events"></div></section>
 <small>本地完成 Dubias 主排名，阈值 0.95。闭集概率不能证明模型身份。<a href="https://modeldial.com/model-detector" rel="noreferrer" target="_blank">手动对照 ModelDial</a> 不改变放行状态。</small>
 </main>
@@ -46,7 +51,7 @@ function budget(){
 function render(){
  const d=latest,s=d.state
  if(first){
- first=false
+ first=false;el("Retention").value=s.Retention
  options('model',[...new Set(d.rows.map(t=>t.Model))].sort(),s.Model)
  options('expected',d.models||[],s.Expected||'gpt-5.6-sol')
  el('scope').value=s.All?'all':'picked';el('enabled').checked=s.Enabled
@@ -61,7 +66,7 @@ function render(){
  else if(blocked)alert.textContent=blocked+' 个来源已隔离　'+Object.values(s.Blocked)[0]+'　请检查服务并复检。'
  else if(s.Enabled&&!d.count)alert.textContent='暂无合格来源，业务请求已暂停。'
  else alert.hidden=true
- const rows=el('rows');rows.replaceChildren()
+ el('gap').textContent=s.Incomplete?'证据不完整，曾有审计写入失败。':'';const rows=el('rows');rows.replaceChildren()
  for(const t of targets()){
  const r=t.Record,entry=node('div','','row'),label=node('div'),box=node('input')
  box.type='checkbox';box.checked=chosen.has(t.ID);box.disabled=!t.On
@@ -71,6 +76,7 @@ function render(){
  details.append(node('span',status,'tag '+(blocked||r.State==='paused'?'bad':'')),node('small','　'+(r.Reason||blocked||'')))
  if(r.Batch){const v=r.Summary;details.append(node('br'),node('small',[r.Batch.slice(0,8),r.Checked.startsWith('0001')?'':new Date(r.Checked).toLocaleString(),v.Prediction,v.Probability==null?'':(100*v.Probability).toFixed(3)+'%',v.Valid?v.Valid+' 题':''].filter(Boolean).join(' · ')))}
  entry.append(label,details)
+ if(r.Batch){const view=node('button','查看证据');view.onclick=()=>{el('source').value=t.ID.slice(0,8);el('batch').value='';evidence(false)};entry.append(view)}
  if(t.Managed){const restore=r.State==='restore',btn=node('button',restore?'人工恢复':'复检');btn.disabled=dirty||['queued','testing'].includes(r.State);btn.onclick=()=>send(restore?'restore':'recheck',{ID:t.ID,Batch:r.Batch});entry.append(btn)}
  rows.append(entry)
  }
@@ -78,6 +84,19 @@ function render(){
  const ev=el('events');ev.replaceChildren(...(s.Events||[]).map(e=>node('div',e)));if(!ev.children.length)ev.textContent='暂无事件'
  budget()
 }
+async function evidence(download){
+ const box=el('timeline')
+ try{
+ const date=id=>el(id).value?new Date(el(id).value).toISOString():undefined
+ const res=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json','X-Quality-Admin':secret},body:JSON.stringify({Action:'export',Source:el('source').value.trim(),Batch:el('batch').value.trim(),Since:date('since'),Until:date('until')})})
+ if(!res.ok)throw Error()
+ const text=await res.text(),items=text.trim()?text.trim().split('\n').map(JSON.parse):[]
+ if(download){const a=node('a');a.href=URL.createObjectURL(new Blob([text]));a.download='quality.jsonl';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);return}
+ box.textContent=items.reverse().map(v=>[new Date(v.Time).toLocaleString(),v.Source,v.Batch,v.Kind,v.Question,'HTTP '+(v.HTTP??'未知'),'映射 '+(v.Mapped??'未知'),v.Class,v.ErrorCode,v.Terminal,v.Attempt?'重发 0 · 阻止 '+v.BlockedReplays:'',v.Result?JSON.stringify(v.Result):''].filter(Boolean).join(' · ')).join('\n')||'此范围没有记录，无法核实历史。'
+ box.scrollIntoView({block:'nearest'})
+ }catch{box.textContent='证据不完整，读取失败。'}
+}
+el('view').onclick=()=>evidence(false);el('download').onclick=()=>evidence(true)
 async function send(Action,extra={}){
  if(busy)return;busy=true
  try{
@@ -90,6 +109,6 @@ async function send(Action,extra={}){
 }
 for(const id of ['model','expected','enabled','scope'])el(id).onchange=()=>{dirty=true;render()}
 for(const id of ['selected','all','cancel'])el(id).onclick=()=>send(id)
-el('save').onclick=()=>send('save',{Enabled:el('enabled').checked,All:el('scope').value==='all',Model:el('model').value,Expected:el('expected').value,Selected:[...chosen]})
+el('save').onclick=()=>send('save',{Retention:+el('Retention').value,Enabled:el('enabled').checked,All:el('scope').value==='all',Model:el('model').value,Expected:el('expected').value,Selected:[...chosen]})
 send('status');setInterval(()=>send('status'),3000)
 </script></html>

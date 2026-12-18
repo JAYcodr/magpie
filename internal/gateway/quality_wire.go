@@ -17,9 +17,10 @@ import (
 
 var errQuality = errors.New("quality guard: request interrupted")
 
-func upstream529(b []byte) bool {
+func upstream529(b []byte) bool { return wireError(b) == "529" }
+func wireError(b []byte) string {
 	if !gjson.ValidBytes(b) {
-		return false
+		return ""
 	}
 	v := gjson.ParseBytes(b)
 	var e gjson.Result
@@ -32,14 +33,35 @@ func upstream529(b []byte) bool {
 			e = v
 		}
 	default:
-		return false
+		return ""
 	}
 	if !e.IsObject() {
-		return false
+		return ""
 	}
 	for _, k := range []string{"code", "status", "status_code", "http_status"} {
 		if e.Get(k).String() == "529" {
+			return "529"
+		}
+	}
+	for _, key := range []string{"code", "type"} {
+		switch v := e.Get(key).String(); v {
+		case "server_is_overloaded", "overloaded_error", "rate_limit_exceeded", "invalid_api_key", "429", "401", "403":
+			return v
+		}
+	}
+	return "other"
+}
+
+func (a *qualityPermit) inspect(b []byte) bool {
+	e := &a.evidence
+	if code := wireError(b); code != "" {
+		e.ErrorCode = code
+		switch code {
+		case "529":
+			e.Class = "structured_529"
 			return true
+		case "overloaded_error", "server_is_overloaded":
+			e.Class = "overload"
 		}
 	}
 	return false
@@ -77,12 +99,24 @@ func (s *qualityStream) Read(p []byte) (int, error) {
 			break
 		}
 	}
-	if upstream529(data.Bytes()) {
+	switch gjson.GetBytes(data.Bytes(), "type").String() {
+	case "response.completed":
+		s.a.evidence.Terminal = "completed"
+	case "response.failed", "error", "response.error":
+		s.a.evidence.Terminal = "failed"
+	}
+	if string(bytes.TrimSpace(data.Bytes())) == "[DONE]" {
+		s.a.evidence.Terminal = "completed"
+	}
+	if s.a.inspect(data.Bytes()) {
+		s.a.evidence.Terminal = "interrupted"
 		s.ready.Reset()
 		s.a.fail(529, "HTTP 529 · quality guard interrupted the stream")
 		return 0, errQuality
 	}
 	if err := s.scanner.Err(); err != nil {
+		s.a.transport(err)
+		s.a.evidence.Terminal = "interrupted"
 		return 0, err
 	}
 	if code, _ := s.a.failure(); code != 0 {
@@ -111,8 +145,14 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 	req.Header.Del("Idempotency-Key")
 	req.Header.Del("X-Idempotency-Key")
 	req.Header.Del("Accept-Encoding")
+	e := &a.evidence
+	e.Protocol = "chat"
+	if strings.HasSuffix(req.URL.Path, "/responses") {
+		e.Protocol = "responses"
+	}
 	res, err := p.Do(&one, req)
 	if err != nil {
+		a.transport(err)
 		var ne net.Error
 		if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
 			a.fail(504, "upstream timeout")
@@ -121,12 +161,28 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 		}
 		return nil, err
 	}
+	e.HTTP = res.StatusCode
+	switch res.StatusCode {
+	case 529:
+		e.Class = "http_529"
+	case 401, 403:
+		e.Class = "auth"
+	case 429:
+		e.Class = "rate_limit"
+	case 408, 504:
+		e.Class = "timeout"
+	default:
+		if res.StatusCode >= 500 {
+			e.Class = "server_error"
+		}
+	}
 	if res.StatusCode == 529 {
 		a.fail(529, "HTTP 529 · account isolated")
 		res.Body.Close()
 		return nil, errQuality
 	}
 	if strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") && res.StatusCode < 400 {
+		e.Terminal = "incomplete"
 		sc := bufio.NewScanner(res.Body)
 		sc.Buffer(nil, maxQualityBody)
 		res.Body = &qualityStream{ReadCloser: res.Body, scanner: sc, a: a}
@@ -135,10 +191,11 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 	defer res.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(res.Body, maxQualityBody+1))
 	if err != nil || len(b) > maxQualityBody {
+		a.transport(err)
 		a.fail(502, "incomplete upstream response")
 		return nil, errQuality
 	}
-	if upstream529(b) {
+	if a.inspect(b) {
 		a.fail(529, "upstream error 529 · account isolated")
 		return nil, errQuality
 	}
@@ -155,4 +212,16 @@ func (a *qualityPermit) send(client *http.Client, p provider.Provider, req *http
 	}
 	res.Body = io.NopCloser(bytes.NewReader(b))
 	return res, nil
+}
+
+func (a *qualityPermit) transport(err error) {
+	var ne net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		a.evidence.Class = "canceled"
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout():
+		a.evidence.Class = "timeout"
+	default:
+		a.evidence.Class = "disconnect"
+	}
 }

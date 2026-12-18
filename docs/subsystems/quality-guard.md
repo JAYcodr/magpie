@@ -19,3 +19,7 @@ An opted-in Server uses qualityGuard.selectOne before the candidate loop and qua
 ## Interrupted work
 
 Before a signed send the permit creates a private marker. A write failure leaves that marker for recoverUnfinished, which quarantines an uncertain source at restart. A missing or unreadable state file after initialization closes the guard. The stop generation and side file are watched by [run-protected.py](../../cmd/magpie-guard/run-protected.py) for a foreground task in a detached worktree on macOS. See the [Chinese runbook and limits](../codex-quality-delivery.zh-CN.md).
+
+## Evidence
+
+[quality_history.go](../../internal/gateway/quality_history.go) stores a separate SQLite timeline beside the state file. The admin export accepts Source (eight characters), Batch and a UTC Since inclusive / Until exclusive interval. A permit records one gateway dispatch at most. A second authorization increments blocked replays. A mapped 529 alone never trips the breaker. Unknown external retries remain null. TestQualityAuditReplay and TestQualityAuditUnavailable cover missing history on the old path and independence of quarantine from audit writes.

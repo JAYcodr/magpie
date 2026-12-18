@@ -101,6 +101,9 @@ func (s *Server) QualityHandler(ctx context.Context, path, host, secret, clientK
 }
 
 type qualityAction struct {
+	Source                             string
+	Since, Until                       time.Time
+	Retention                          int
 	Action, Expected, Model, ID, Batch string
 	Enabled, All                       bool
 	Selected                           []string
@@ -110,6 +113,16 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 	var in qualityAction
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&in) != nil {
 		http.Error(w, "bad request", 400)
+		return
+	}
+	if in.Action == "export" {
+		g.mu.Lock()
+		cutoff := g.cutoff()
+		g.mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		if g.export(w, in, cutoff) != nil {
+			http.Error(w, "证据不完整", 500)
+		}
 		return
 	}
 	if in.Action != "status" {
@@ -130,6 +143,9 @@ func (g *qualityGuard) control(w http.ResponseWriter, r *http.Request, demo bool
 		}
 		if g.state.Enabled && !in.Enabled {
 			g.stopTasks()
+		}
+		if in.Retention > 0 && in.Retention <= 3650 {
+			g.state.Retention = in.Retention
 		}
 		g.state.Enabled = in.Enabled
 		g.state.All = in.All

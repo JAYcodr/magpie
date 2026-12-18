@@ -40,6 +40,8 @@ type qualityRecord struct {
 }
 
 type qualityState struct {
+	Retention       int
+	Incomplete      bool
 	StopGeneration  string
 	Schema          int
 	Enabled, All    bool
@@ -51,6 +53,8 @@ type qualityState struct {
 }
 
 type qualityGuard struct {
+	now      func() time.Time
+	replays  map[string][]time.Time
 	detector *fingerprint.Detector
 	jobs     []qualityJob
 	wake     chan struct{}
@@ -91,7 +95,7 @@ func (t qualityTarget) key() string   { return qualityHash(t.ID, t.Model) }
 func (t qualityTarget) alias() string { return t.Provider + " · " + t.ID[:8] }
 
 func newQuality(path string, notify func(string)) *qualityGuard {
-	g := &qualityGuard{wake: make(chan struct{}, 1), path: path, notify: notify, recent: map[string]time.Time{}, active: map[*qualityPermit]context.CancelFunc{}}
+	g := &qualityGuard{now: time.Now, replays: map[string][]time.Time{}, wake: make(chan struct{}, 1), path: path, notify: notify, recent: map[string]time.Time{}, active: map[*qualityPermit]context.CancelFunc{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) && os.Mkdir(path+".initialized", 0700) == nil {
 		g.state = qualityState{Schema: 1, Selected: map[string]bool{}, Blocked: map[string]string{}, Records: map[string]qualityRecord{}}
@@ -102,6 +106,9 @@ func newQuality(path string, notify func(string)) *qualityGuard {
 		g.cancelAll()
 	}
 	if !g.broken {
+		if g.state.Retention <= 0 {
+			g.state.Retention = 30
+		}
 		g.recoverUnfinished()
 	}
 	return g
@@ -124,7 +131,7 @@ func (g *qualityGuard) save() {
 	}
 }
 func (g *qualityGuard) event(msg string) {
-	now := time.Now()
+	now := g.now()
 	if now.Sub(g.recent[msg]) < 5*time.Minute {
 		return
 	}
@@ -246,6 +253,9 @@ func (g *qualityGuard) isolate(t qualityTarget, reason string) {
 }
 
 type qualityPermit struct {
+	start       time.Time
+	evidence    qualityEvidence
+	replays     int
 	marker      string
 	guard       *qualityGuard
 	target      qualityTarget
@@ -269,12 +279,18 @@ func (g *qualityGuard) valid(a *qualityPermit) bool {
 func (g *qualityGuard) bind(ctx context.Context, t qualityTarget, batch string, probe bool) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	a := &qualityPermit{guard: g, target: t, batch: batch, probe: probe}
+	a.start = g.now()
+	a.evidence = qualityEvidence{Source: t.ID[:8], Batch: batch, Model: t.Model, Actual: t.Actual, Kind: "business", Request: batchID()}
+	if probe {
+		a.evidence.Kind = "probe"
+	}
 	g.active[a] = cancel
 	return context.WithValue(ctx, qualityContext{}, a), func() {
 		cancel()
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		delete(g.active, a)
+		a.record()
 		if a.marker != "" && !g.broken && os.Remove(a.marker) != nil {
 			g.fault()
 		}
@@ -323,7 +339,11 @@ func (a *qualityPermit) fail(code int, msg string) {
 	a.status = code
 	a.reason = msg
 	if code == 529 {
-		g.isolate(a.target, "HTTP 529")
+		reason := "HTTP 529"
+		if a.evidence.HTTP != 529 {
+			reason = "上游结构化 529"
+		}
+		g.isolate(a.target, reason)
 		return
 	}
 	g.event(a.target.alias() + " · " + msg)
@@ -346,6 +366,9 @@ func (a *qualityPermit) authorize(ctx context.Context, p provider.Provider, mode
 	g.refresh()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if a.sent {
+		a.replays++
+	}
 	if ctx.Err() != nil || a.sent || !g.valid(a) || qualityID(p) != a.target.ID || model != a.target.Actual {
 		return false
 	}

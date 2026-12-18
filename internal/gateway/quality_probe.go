@@ -180,7 +180,7 @@ func (s *Server) qualityBatch(ctx context.Context, j qualityJob) (fingerprint.Su
 		seen[ch.ID] = true
 		seen[ch.Prompt] = true
 		q, cancel := context.WithTimeout(ctx, 90*time.Second)
-		answer, err := s.qualityAsk(q, j, ch)
+		answer, err := s.qualityAsk(q, j, ch, len(outputs)+1)
 		timeout := q.Err() == context.DeadlineExceeded
 		cancel()
 		if timeout {
@@ -198,7 +198,7 @@ func (s *Server) qualityBatch(ctx context.Context, j qualityJob) (fingerprint.Su
 	return summary, ""
 }
 
-func (s *Server) qualityAsk(ctx context.Context, j qualityJob, ch lm.Challenge) (string, error) {
+func (s *Server) qualityAsk(ctx context.Context, j qualityJob, ch lm.Challenge, question int) (string, error) {
 	t := j.target
 	g := s.quality
 	g.refresh()
@@ -234,6 +234,7 @@ func (s *Server) qualityAsk(ctx context.Context, j qualityJob, ch lm.Challenge) 
 	}
 	g.mu.Lock()
 	q, end := g.bind(ctx, t, j.batch, true)
+	permitOf(q).evidence.Question = question
 	g.mu.Unlock()
 	defer end()
 	// Do not call Prepare here. It adds Codex instructions and conversation state.
